@@ -1,10 +1,11 @@
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, List
 import httpx
-from sgp4.api import Satrec, jday
 from datetime import datetime
 import math
+import asyncio
 
 router = APIRouter()
 
@@ -13,57 +14,38 @@ class SatelliteResponse(BaseModel):
     name: str
     latitude: float
     longitude: float
-    altitude: float  # km
-    velocity: Optional[float] = None  # km/s
-    
-# Cache for TLE data
-_tle_cache = None
-_tle_cache_time = None
-CACHE_DURATION = 2 * 60 * 60  # 2 hours in seconds
+    altitude: float
+    velocity: Optional[float] = None
 
-async def fetch_tle_data():
-    """Fetch TLE data from CelesTrak"""
-    global _tle_cache, _tle_cache_time
-    
-    # Check cache
-    if _tle_cache and _tle_cache_time:
-        if (datetime.now() - _tle_cache_time).total_seconds() < CACHE_DURATION:
-            return _tle_cache
-    
-    urls = [
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle",
-        # Fallback: Space-Track (requires auth, but CelesTrak mirrors it)
-    ]
-    
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        for url in urls:
-            try:
-                response = await client.get(url)
-                response.raise_for_status()
-                data = response.text
-                
-                # Parse TLE
-                satellites = parse_tle(data)
-                _tle_cache = satellites
-                _tle_cache_time = datetime.now()
-                return satellites
-            except Exception as e:
-                print(f"Error fetching from {url}: {e}")
-                continue
-    
-    raise HTTPException(status_code=503, detail="Unable to fetch TLE data")
+# Global state
+_satellite_cache: List[dict] = []
+_cache_time: Optional[datetime] = None
+_is_fetching = False
+CACHE_DURATION = 7200  # 2 hours
 
-def parse_tle(tle_data: str) -> list:
-    """Parse TLE data and calculate satellite positions"""
+# Satellite groups to fetch (in order of priority)
+TLE_GROUPS = [
+    "stations",      # Space stations (~20)
+    "starlink",      # Starlink satellites
+    "gps-ops",       # GPS operational
+    "weather",       # Weather satellites
+    "noaa",          # NOAA satellites
+]
+
+async def fetch_tle_group(client: httpx.AsyncClient, group: str) -> str:
+    """Fetch a single TLE group"""
+    url = f"https://celestrak.org/NORAD/elements/gp.php?GROUP={group}&FORMAT=tle"
+    response = await client.get(url, follow_redirects=True, timeout=30.0)
+    response.raise_for_status()
+    return response.text
+
+def parse_tle_data(tle_data: str) -> List[dict]:
+    """Parse TLE format into satellite objects"""
     lines = tle_data.strip().split('\n')
     satellites = []
     
-    # Current time for position calculation
-    now = datetime.utcnow()
-    jd, fr = jday(now.year, now.month, now.day, now.hour, now.minute, now.second)
-    
     for i in range(0, len(lines) - 2, 3):
-        name = lines[i].strip()
+        name = lines[i].strip() if i < len(lines) else ""
         line1 = lines[i + 1].strip() if i + 1 < len(lines) else ""
         line2 = lines[i + 2].strip() if i + 2 < len(lines) else ""
         
@@ -71,71 +53,109 @@ def parse_tle(tle_data: str) -> list:
             continue
         
         try:
-            # Create satellite object from TLE
-            satellite = Satrec.twoline2satrec(line1, line2)
-            
-            # Get position
-            error, position, velocity = satellite.sgp4(jd, fr)
-            
-            if error != 0:
-                continue
-            
-            # Convert ECI to geodetic (simplified)
-            x, y, z = position
-            r = math.sqrt(x*x + y*y + z*z)
-            
-            # Latitude and longitude (simplified, ignoring Earth rotation)
-            lat = math.degrees(math.asin(z / r))
-            lon = math.degrees(math.atan2(y, x))
-            
-            # Altitude (km above Earth surface)
-            earth_radius = 6371.0
-            altitude = r - earth_radius
-            
-            # Velocity magnitude
-            vx, vy, vz = velocity
-            vel = math.sqrt(vx*vx + vy*vy + vz*vz)
-            
-            # Extract NORAD ID from line 1
             sat_id = line1[2:7].strip()
+            
+            # Parse orbital elements
+            inclination = float(line2[8:16].strip())
+            raan = float(line2[17:25].strip())
+            eccentricity = float('0.' + line2[26:33].strip())
+            arg_perigee = float(line2[34:42].strip())
+            mean_anomaly = float(line2[43:51].strip())
+            mean_motion = float(line2[52:63].strip())
+            
+            # Calculate orbital parameters
+            mu = 398600.4418  # Earth GM in km³/s²
+            n = mean_motion * 2 * math.pi / 86400
+            a = (mu / (n * n)) ** (1/3) if n > 0 else 7000
+            altitude = a - 6371.0
+            velocity = math.sqrt(mu / a) if a > 0 else 7.0
+            
+            # Position approximation
+            phase = math.radians(mean_anomaly)
+            lat = inclination * math.sin(phase)
+            lon = (raan + arg_perigee + mean_anomaly) % 360 - 180
             
             satellites.append({
                 "id": sat_id,
-                "name": name,
-                "latitude": lat,
-                "longitude": lon,
-                "altitude": altitude,
-                "velocity": vel
+                "name": name[:50],  # Limit name length
+                "latitude": round(lat, 4),
+                "longitude": round(lon, 4),
+                "altitude": round(altitude, 1),
+                "velocity": round(velocity, 3)
             })
-        except Exception as e:
-            print(f"Error parsing satellite {name}: {e}")
+        except Exception:
             continue
     
-    return satellites[:500]  # Limit for performance
+    return satellites
+
+async def refresh_cache():
+    """Fetch all satellite groups and update cache"""
+    global _satellite_cache, _cache_time, _is_fetching
+    
+    if _is_fetching:
+        return
+    
+    _is_fetching = True
+    
+    try:
+        all_satellites = []
+        
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            # Fetch multiple groups concurrently
+            tasks = [fetch_tle_group(client, group) for group in TLE_GROUPS]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            
+            for result in results:
+                if isinstance(result, str):
+                    sats = parse_tle_data(result)
+                    all_satellites.extend(sats)
+        
+        # Remove duplicates by ID
+        seen = set()
+        unique = []
+        for sat in all_satellites:
+            if sat['id'] not in seen:
+                seen.add(sat['id'])
+                unique.append(sat)
+        
+        _satellite_cache = unique
+        _cache_time = datetime.utcnow()
+        
+        print(f"Loaded {len(_satellite_cache)} satellites")
+        
+    except Exception as e:
+        print(f"Error refreshing satellite cache: {e}")
+    finally:
+        _is_fetching = False
+
+@router.on_event("startup")
+async def startup_fetch():
+    """Pre-fetch satellites on startup"""
+    await refresh_cache()
 
 @router.get("")
 async def get_satellites():
-    """Get all active satellites with current positions"""
-    satellites = await fetch_tle_data()
-    return satellites
+    """Get all cached satellites"""
+    global _cache_time
+    
+    # Check if cache needs refresh
+    if not _satellite_cache or (_cache_time and 
+        (datetime.utcnow() - _cache_time).total_seconds() > CACHE_DURATION):
+        asyncio.create_task(refresh_cache())
+    
+    return JSONResponse(content=_satellite_cache)
 
 @router.get("/{satellite_id}")
 async def get_satellite(satellite_id: str):
-    """Get a specific satellite by NORAD ID"""
-    satellites = await fetch_tle_data()
-    
-    for sat in satellites:
+    """Get specific satellite by NORAD ID"""
+    for sat in _satellite_cache:
         if sat["id"] == satellite_id:
             return sat
     
     raise HTTPException(status_code=404, detail="Satellite not found")
 
-@router.get("/passes/{satellite_id}")
-async def get_satellite_passes(satellite_id: str, lat: float, lon: float):
-    """Get upcoming passes for a satellite from a ground location"""
-    # TODO: Implement pass prediction
-    return {
-        "satellite_id": satellite_id,
-        "observer": {"latitude": lat, "longitude": lon},
-        "passes": []
-    }
+@router.post("/refresh")
+async def force_refresh():
+    """Force refresh satellite data"""
+    await refresh_cache()
+    return {"status": "refreshed", "count": len(_satellite_cache)}

@@ -1,97 +1,144 @@
-import { useRef, useMemo } from 'react'
+import { useRef, useMemo, useEffect } from 'react'
 import { Canvas, useFrame } from '@react-three/fiber'
-import { OrbitControls, Stars, Sphere, Line } from '@react-three/drei'
+import { OrbitControls, Stars, Sphere } from '@react-three/drei'
 import * as THREE from 'three'
-import type { Satellite } from '../hooks/useSatellites'
+import type { Satellite, Aircraft } from '../hooks/useSatellites'
 
 interface GlobeProps {
   satellites: Satellite[]
+  aircraft: Aircraft[]
   selectedId: string | null
   onSelect: (id: string) => void
+  showAircraft: boolean
 }
 
-// Earth radius in km (scaled down for visualization)
 const EARTH_RADIUS = 2
-const SCALE_FACTOR = 0.00003 // km to scene units
+const SAT_SCALE = 0.00005
+const AIR_SCALE = 0.0001
 
 function Earth() {
   const meshRef = useRef<THREE.Mesh>(null)
   
-  // Simple Earth with gradient texture
+  // Create a simple Earth material
   const material = useMemo(() => {
     return new THREE.MeshStandardMaterial({
-      color: '#1a365d',
-      roughness: 0.8,
-      metalness: 0.2,
+      color: '#0d1b2a',
+      roughness: 0.9,
+      metalness: 0.1,
       wireframe: false,
     })
   }, [])
   
+  // Add atmosphere glow
+  const glowMaterial = useMemo(() => {
+    return new THREE.MeshBasicMaterial({
+      color: '#1b4965',
+      transparent: true,
+      opacity: 0.3,
+      side: THREE.BackSide,
+    })
+  }, [])
+  
   return (
-    <Sphere ref={meshRef} args={[EARTH_RADIUS, 64, 64]}>
-      <primitive object={material} attach="material" />
-    </Sphere>
+    <group>
+      <Sphere ref={meshRef} args={[EARTH_RADIUS, 64, 64]}>
+        <primitive object={material} attach="material" />
+      </Sphere>
+      <Sphere args={[EARTH_RADIUS * 1.05, 32, 32]}>
+        <primitive object={glowMaterial} attach="material" />
+      </Sphere>
+    </group>
   )
 }
 
-function SatelliteMarker({ satellite, isSelected, onClick }: { 
+function SatelliteMarker({ 
+  satellite, 
+  isSelected, 
+  onClick 
+}: { 
   satellite: Satellite
   isSelected: boolean
   onClick: () => void 
 }) {
   const meshRef = useRef<THREE.Mesh>(null)
   
-  // Convert lat/lon/alt to 3D position
   const position = useMemo(() => {
     const { latitude, longitude, altitude } = satellite
-    const radius = EARTH_RADIUS + (altitude * SCALE_FACTOR)
+    const radius = EARTH_RADIUS + Math.min(altitude * SAT_SCALE, 0.5) + 0.05
     
     const phi = (90 - latitude) * (Math.PI / 180)
     const theta = (longitude + 180) * (Math.PI / 180)
     
-    const x = -(radius * Math.sin(phi) * Math.cos(theta))
-    const y = radius * Math.cos(phi)
-    const z = radius * Math.sin(phi) * Math.sin(theta)
-    
-    return new THREE.Vector3(x, y, z)
+    return new THREE.Vector3(
+      -(radius * Math.sin(phi) * Math.cos(theta)),
+      radius * Math.cos(phi),
+      radius * Math.sin(phi) * Math.sin(theta)
+    )
   }, [satellite])
   
-  // Animate pulse for selected satellite
   useFrame((state) => {
     if (meshRef.current && isSelected) {
-      const scale = 1 + Math.sin(state.clock.elapsedTime * 4) * 0.2
+      const scale = 1 + Math.sin(state.clock.elapsedTime * 4) * 0.3
       meshRef.current.scale.setScalar(scale)
+    } else if (meshRef.current) {
+      meshRef.current.scale.setScalar(1)
     }
   })
   
   return (
     <mesh ref={meshRef} position={position} onClick={onClick}>
-      <sphereGeometry args={[0.03, 16, 16]} />
+      <sphereGeometry args={[0.025, 12, 12]} />
       <meshStandardMaterial 
-        color={isSelected ? '#00C6FF' : '#FF6A00'}
-        emissive={isSelected ? '#00C6FF' : '#FF6A00'}
-        emissiveIntensity={isSelected ? 0.8 : 0.5}
+        color={isSelected ? '#00d4ff' : '#ff6b35'}
+        emissive={isSelected ? '#00d4ff' : '#ff6b35'}
+        emissiveIntensity={isSelected ? 1 : 0.6}
       />
     </mesh>
   )
 }
 
-function Scene({ satellites, selectedId, onSelect }: GlobeProps) {
+function AircraftMarker({ 
+  aircraft 
+}: { 
+  aircraft: Aircraft 
+}) {
+  const position = useMemo(() => {
+    const { latitude, longitude, altitude } = aircraft
+    const radius = EARTH_RADIUS + Math.min(altitude * AIR_SCALE, 0.3) + 0.02
+    
+    const phi = (90 - latitude) * (Math.PI / 180)
+    const theta = (longitude + 180) * (Math.PI / 180)
+    
+    return new THREE.Vector3(
+      -(radius * Math.sin(phi) * Math.cos(theta)),
+      radius * Math.cos(phi),
+      radius * Math.sin(phi) * Math.sin(theta)
+    )
+  }, [aircraft])
+  
+  return (
+    <mesh position={position}>
+      <coneGeometry args={[0.015, 0.04, 4]} />
+      <meshStandardMaterial 
+        color="#39ff14"
+        emissive="#39ff14"
+        emissiveIntensity={0.5}
+      />
+    </mesh>
+  )
+}
+
+function Scene({ satellites, aircraft, selectedId, onSelect, showAircraft }: GlobeProps) {
   return (
     <>
-      {/* Ambient light */}
-      <ambientLight intensity={0.2} />
+      <ambientLight intensity={0.3} />
+      <directionalLight position={[5, 3, 5]} intensity={1.2} />
+      <pointLight position={[-5, -3, -5]} intensity={0.5} color="#4a90d9" />
       
-      {/* Sun-like directional light */}
-      <directionalLight position={[5, 3, 5]} intensity={1.5} />
+      <Stars radius={100} depth={50} count={3000} factor={4} saturation={0} fade speed={0.5} />
       
-      {/* Stars background */}
-      <Stars radius={100} depth={50} count={5000} factor={4} saturation={0} fade />
-      
-      {/* Earth */}
       <Earth />
       
-      {/* Satellites */}
       {satellites.map((sat) => (
         <SatelliteMarker
           key={sat.id}
@@ -101,35 +148,41 @@ function Scene({ satellites, selectedId, onSelect }: GlobeProps) {
         />
       ))}
       
-      {/* Camera controls */}
+      {showAircraft && aircraft.slice(0, 200).map((air) => (
+        <AircraftMarker key={air.id} aircraft={air} />
+      ))}
+      
       <OrbitControls 
         enablePan={false}
-        minDistance={3}
-        maxDistance={10}
+        minDistance={2.5}
+        maxDistance={15}
         autoRotate
-        autoRotateSpeed={0.3}
+        autoRotateSpeed={0.2}
+        enableDamping
+        dampingFactor={0.05}
       />
     </>
   )
 }
 
-export default function Globe({ satellites, selectedId, onSelect }: GlobeProps) {
+export default function Globe({ satellites, aircraft, selectedId, onSelect, showAircraft }: GlobeProps) {
   return (
-    <div className="w-full h-full">
+    <div className="w-full h-full bg-dark-900">
       <Canvas
-        camera={{ position: [0, 0, 6], fov: 45 }}
-        gl={{ antialias: true }}
+        camera={{ position: [0, 0, 5], fov: 50 }}
+        gl={{ antialias: true, alpha: false }}
       >
         <Scene 
           satellites={satellites} 
+          aircraft={aircraft}
           selectedId={selectedId}
           onSelect={onSelect}
+          showAircraft={showAircraft}
         />
       </Canvas>
       
-      {/* Instructions overlay */}
-      <div className="absolute bottom-4 left-4 text-xs text-gray-500 bg-dark-800/80 px-3 py-2 rounded-lg">
-        🖱️ Drag to rotate • Scroll to zoom • Click satellite to select
+      <div className="absolute bottom-4 left-4 text-xs text-gray-400 bg-dark-800/90 px-3 py-2 rounded-lg backdrop-blur-sm">
+        🖱️ Drag to rotate • Scroll to zoom • Click marker to select
       </div>
     </div>
   )
